@@ -12,6 +12,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Diagnostics;
 using System.Text;
 using NetSerializer.TypeSerializers;
@@ -251,6 +252,28 @@ namespace NetSerializer
 		{
 			lock (m_modifyLock)
 				AddTypesInternal(typeMap);
+		}
+
+		/// <summary>
+		/// Create and compile the deserialization delegates of every type now rather than the first time each type
+		/// gets deserialized.
+		/// </summary>
+		public void WarmUpReaders()
+		{
+			SortedList<uint, Type> types;
+
+			lock (m_modifyLock)
+				types = m_runtimeTypeIDList.ToSortedList();
+
+			foreach (var type in types.Values)
+			{
+				lock (m_modifyLock)
+				{
+					// Creating the delegates doesn't compile the generated methods, preparing them does.
+					RuntimeHelpers.PrepareDelegate(GenerateReaderTrampoline(type));
+					RuntimeHelpers.PrepareDelegate(GenerateDirectReaderDelegate(type));
+				}
+			}
 		}
 
 		/// <summary>
