@@ -1,126 +1,184 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
-using System.Diagnostics;
-using System.IO;
 using System.Reflection;
+using System.Reflection.Emit;
 
-namespace NetSerializer.TypeSerializers
+namespace NetSerializer.TypeSerializers;
+
+/// <summary>
+/// Serializes <see cref="HashSet{T}"/> and <see cref="ImmutableHashSet{T}"/>.
+/// </summary>
+/// <remarks>
+/// Wire format: varint (count + 1), where 0 means null, then each element.
+/// </remarks>
+sealed class HashSetSerializer : IDynamicTypeSerializer
 {
-    sealed class HashSetSerializer : IStaticTypeSerializer
-    {
-        public bool Handles(Type type)
-        {
-            if (!type.IsGenericType)
-                return false;
+	static readonly MethodInfo ToImmutableMethod =
+		typeof(HashSetSerializer).GetMethod(nameof(ToImmutable), BindingFlags.Static | BindingFlags.NonPublic)!;
 
-            var genTypeDef = type.GetGenericTypeDefinition();
+	public bool Handles(Type type)
+	{
+		if (!type.IsGenericType)
+			return false;
 
-            return genTypeDef == typeof(HashSet<>) || genTypeDef == typeof(ImmutableHashSet<>);
-        }
+		var genTypeDef = type.GetGenericTypeDefinition();
 
-        public IEnumerable<Type> GetSubtypes(Type type)
-        {
-            return new[] {typeof(uint), type.GetGenericArguments()[0].MakeArrayType()};
-        }
+		return genTypeDef == typeof(HashSet<>) || genTypeDef == typeof(ImmutableHashSet<>);
+	}
 
-        public MethodInfo GetStaticWriter(Type type)
-        {
-            Debug.Assert(type.IsGenericType);
+	public IEnumerable<Type> GetSubtypes(Type type)
+	{
+		return new[] { typeof(uint), type.GetGenericArguments()[0] };
+	}
 
-            if (!type.IsGenericType)
-                throw new Exception();
+	public void GenerateWriterMethod(Serializer serializer, Type type, ILGenerator il)
+	{
+		// arg0: Serializer, arg1: Stream, arg2: value
 
-            var genTypeDef = type.GetGenericTypeDefinition();
+		var elemType = type.GetGenericArguments()[0];
+		var elemData = serializer.GetIndirectData(elemType);
 
-            Debug.Assert(genTypeDef == typeof(HashSet<>) || genTypeDef == typeof(ImmutableHashSet<>));
+		// if value == null write 0
+		var notNullLabel = il.DefineLabel();
+		il.Emit(OpCodes.Ldarg_2);
+		il.Emit(OpCodes.Brtrue_S, notNullLabel);
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldc_I4_0);
+		il.Emit(OpCodes.Call, serializer.GetDirectWriter(typeof(uint)));
+		il.Emit(OpCodes.Ret);
+		il.MarkLabel(notNullLabel);
 
-            var containerType = GetType();
+		// write count + 1
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldarg_2);
+		il.Emit(OpCodes.Callvirt, type.GetProperty("Count")!.GetMethod!);
+		il.Emit(OpCodes.Ldc_I4_1);
+		il.Emit(OpCodes.Add);
+		il.Emit(OpCodes.Call, serializer.GetDirectWriter(typeof(uint)));
 
-            var reader = Helpers.GetGenWriter(containerType, genTypeDef);
+		// foreach (var item in value) with the struct enumerator so nothing is boxed.
+		var getEnumerator = type.GetMethod("GetEnumerator", Type.EmptyTypes)!;
+		var enumeratorType = getEnumerator.ReturnType;
+		var enumeratorLocal = il.DeclareLocal(enumeratorType);
 
-            var genArgs = type.GetGenericArguments();
+		il.Emit(OpCodes.Ldarg_2);
+		il.Emit(OpCodes.Callvirt, getEnumerator);
+		il.Emit(OpCodes.Stloc, enumeratorLocal);
 
-            reader = reader.MakeGenericMethod(genArgs);
+		var loopBodyLabel = il.DefineLabel();
+		var loopCheckLabel = il.DefineLabel();
+		il.Emit(OpCodes.Br, loopCheckLabel);
 
-            return reader;
-        }
+		il.MarkLabel(loopBodyLabel);
 
-        public MethodInfo GetStaticReader(Type type)
-        {
-            Debug.Assert(type.IsGenericType);
+		if (elemData.WriterNeedsInstance)
+			il.Emit(OpCodes.Ldarg_0);
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldloca, enumeratorLocal);
+		il.Emit(OpCodes.Call, enumeratorType.GetProperty("Current")!.GetMethod!);
+		il.Emit(OpCodes.Call, elemData.WriterMethodInfo);
 
-            if (!type.IsGenericType)
-                throw new Exception();
+		il.MarkLabel(loopCheckLabel);
+		il.Emit(OpCodes.Ldloca, enumeratorLocal);
+		il.Emit(OpCodes.Call, enumeratorType.GetMethod("MoveNext", Type.EmptyTypes)!);
+		il.Emit(OpCodes.Brtrue, loopBodyLabel);
 
-            var genTypeDef = type.GetGenericTypeDefinition();
+		// HashSet's Dispose is a NOOP, ImmutableHashSet's returns pooled memory.
+		il.Emit(OpCodes.Ldloca, enumeratorLocal);
+		il.Emit(OpCodes.Call, enumeratorType.GetMethod("Dispose", Type.EmptyTypes)!);
 
-            Debug.Assert(genTypeDef == typeof(HashSet<>) || genTypeDef == typeof(ImmutableHashSet<>));
+		il.Emit(OpCodes.Ret);
+	}
 
-            var containerType = GetType();
+	public void GenerateReaderMethod(Serializer serializer, Type type, ILGenerator il)
+	{
+		// arg0: Serializer, arg1: stream, arg2: out value
 
-            var reader = Helpers.GetGenReader(containerType, genTypeDef);
+		var elemType = type.GetGenericArguments()[0];
+		var elemData = serializer.GetIndirectData(elemType);
+		var setType = typeof(HashSet<>).MakeGenericType(elemType);
 
-            var genArgs = type.GetGenericArguments();
+		// read count + 1
+		var lenLocal = il.DeclareLocal(typeof(uint));
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldloca_S, lenLocal);
+		il.Emit(OpCodes.Call, serializer.GetDirectReader(typeof(uint)));
 
-            reader = reader.MakeGenericMethod(genArgs);
+		// if len == 0 return null
+		var notNullLabel = il.DefineLabel();
+		il.Emit(OpCodes.Ldloc_S, lenLocal);
+		il.Emit(OpCodes.Brtrue_S, notNullLabel);
+		il.Emit(OpCodes.Ldarg_2);
+		il.Emit(OpCodes.Ldnull);
+		il.Emit(OpCodes.Stind_Ref);
+		il.Emit(OpCodes.Ret);
+		il.MarkLabel(notNullLabel);
 
-            return reader;
-        }
+		il.Emit(OpCodes.Ldloc_S, lenLocal);
+		il.Emit(OpCodes.Ldc_I4_1);
+		il.Emit(OpCodes.Sub);
+		il.Emit(OpCodes.Stloc_S, lenLocal);
 
-        public static void BaseWritePrimitive<T>(Serializer serializer, Stream stream, IReadOnlySet<T> value)
-        {
-            if (value == null)
-            {
-                serializer.Serialize(stream, null);
-                return;
-            }
+		// Validate the declared count before allocating.
+		il.Emit(OpCodes.Ldarg_0);
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldloc_S, lenLocal);
+		il.Emit(Helpers.ElementsNeverEmpty(serializer, elemType) ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
+		il.Emit(OpCodes.Sizeof, elemType);
+		il.Emit(OpCodes.Call, typeof(Helpers).GetMethod(nameof(Helpers.ValidateCollectionLength))!);
 
-            var array = new T[value.Count];
+		var setLocal = il.DeclareLocal(setType);
+		il.Emit(OpCodes.Ldloc_S, lenLocal);
+		il.Emit(OpCodes.Conv_I4);
+		il.Emit(OpCodes.Newobj, setType.GetConstructor(new[] { typeof(int) })!);
+		il.Emit(OpCodes.Stloc_S, setLocal);
 
-            var i = 0;
-            foreach (var t in value)
-                array[i++] = t;
+		var elemLocal = il.DeclareLocal(elemType);
+		var idxLocal = il.DeclareLocal(typeof(int));
 
-            serializer.Serialize(stream, array);
-        }
+		il.Emit(OpCodes.Ldc_I4_0);
+		il.Emit(OpCodes.Stloc_S, idxLocal);
 
-        public static void WritePrimitive<T>(Serializer serializer, Stream stream, HashSet<T> value)
-        {
-	        BaseWritePrimitive(serializer, stream, value);
-        }
+		var loopBodyLabel = il.DefineLabel();
+		var loopCheckLabel = il.DefineLabel();
+		il.Emit(OpCodes.Br, loopCheckLabel);
 
-        public static void WritePrimitive<T>(Serializer serializer, Stream stream, ImmutableHashSet<T> value)
-        {
-	        BaseWritePrimitive(serializer, stream, value);
-        }
+		il.MarkLabel(loopBodyLabel);
 
-        public static void ReadPrimitive<T>(Serializer serializer, Stream stream, out HashSet<T> value)
-        {
-            var array = Helpers.CastDeserialized<T[]>(serializer.Deserialize(stream));
+		if (elemData.ReaderNeedsInstance)
+			il.Emit(OpCodes.Ldarg_0);
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldloca_S, elemLocal);
+		il.Emit(OpCodes.Call, Helpers.GetCheckedReader(elemType, elemData));
 
-            if (array == null)
-            {
-                value = null;
-                return;
-            }
+		// Duplicates are ignored.
+		il.Emit(OpCodes.Ldloc_S, setLocal);
+		il.Emit(OpCodes.Ldloc_S, elemLocal);
+		il.Emit(OpCodes.Callvirt, setType.GetMethod("Add", new[] { elemType })!);
+		il.Emit(OpCodes.Pop);
 
-            value = new HashSet<T>();
+		il.Emit(OpCodes.Ldloc_S, idxLocal);
+		il.Emit(OpCodes.Ldc_I4_1);
+		il.Emit(OpCodes.Add);
+		il.Emit(OpCodes.Stloc_S, idxLocal);
 
-            foreach (var t in array)
-                value.Add(t);
-        }
+		il.MarkLabel(loopCheckLabel);
+		il.Emit(OpCodes.Ldloc_S, idxLocal);
+		il.Emit(OpCodes.Ldloc_S, lenLocal);
+		il.Emit(OpCodes.Conv_I4);
+		il.Emit(OpCodes.Blt, loopBodyLabel);
 
-        public static void ReadPrimitive<T>(Serializer serializer, Stream stream, out ImmutableHashSet<T> value)
-        {
-	        ReadPrimitive(serializer, stream, out HashSet<T> builder);
-	        if (builder == null)
-	        {
-		        value = null;
-		        return;
-	        }
+		il.Emit(OpCodes.Ldarg_2);
+		il.Emit(OpCodes.Ldloc_S, setLocal);
+		if (type.GetGenericTypeDefinition() == typeof(ImmutableHashSet<>))
+			il.Emit(OpCodes.Call, ToImmutableMethod.MakeGenericMethod(elemType));
+		il.Emit(OpCodes.Stind_Ref);
+		il.Emit(OpCodes.Ret);
+	}
 
-            value = builder.ToImmutableHashSet();
-        }
-    }
+	static ImmutableHashSet<T> ToImmutable<T>(HashSet<T> set)
+	{
+		return set.ToImmutableHashSet();
+	}
 }
