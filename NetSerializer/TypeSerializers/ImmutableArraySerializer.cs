@@ -1,13 +1,15 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
-using System.IO;
-using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.InteropServices;
 
-namespace NetSerializer;
+namespace NetSerializer.TypeSerializers;
 
-internal sealed class ImmutableArraySerializer : IStaticTypeSerializer
+/// <summary>
+/// Serializes <see cref="ImmutableArray{T}"/>.
+/// </summary>
+internal sealed class ImmutableArraySerializer : IDynamicTypeSerializer
 {
 	public bool Handles(Type type)
 	{
@@ -19,37 +21,45 @@ internal sealed class ImmutableArraySerializer : IStaticTypeSerializer
 		return [type.GetGenericArguments()[0].MakeArrayType()];
 	}
 
-	public MethodInfo GetStaticWriter(Type type)
+	public void GenerateWriterMethod(Serializer serializer, Type type, ILGenerator il)
 	{
+		// arg0: Serializer, arg1: Stream, arg2: value
+
 		var elementType = type.GetGenericArguments()[0];
+		var arrayData = serializer.GetIndirectData(elementType.MakeArrayType());
 
-		return typeof(ImmutableArraySerializer)
-			.GetMethod("Serialize", BindingFlags.Static | BindingFlags.NonPublic)!
-			.MakeGenericMethod(elementType);
+		if (arrayData.WriterNeedsInstance)
+			il.Emit(OpCodes.Ldarg_0);
+
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldarg_2);
+		il.Emit(OpCodes.Call, typeof(ImmutableCollectionsMarshal).GetMethod(nameof(ImmutableCollectionsMarshal.AsArray))!
+			.MakeGenericMethod(elementType));
+		il.Emit(OpCodes.Call, arrayData.WriterMethodInfo);
+		il.Emit(OpCodes.Ret);
 	}
 
-	public MethodInfo GetStaticReader(Type type)
+	public void GenerateReaderMethod(Serializer serializer, Type type, ILGenerator il)
 	{
+		// arg0: Serializer, arg1: stream, arg2: out value
+
 		var elementType = type.GetGenericArguments()[0];
+		var arrayType = elementType.MakeArrayType();
+		var arrayData = serializer.GetIndirectData(arrayType);
+		var arrayLocal = il.DeclareLocal(arrayType);
 
-		return typeof(ImmutableArraySerializer)
-			.GetMethod("Deserialize", BindingFlags.Static | BindingFlags.NonPublic)!
-			.MakeGenericMethod(elementType);
-	}
+		if (arrayData.ReaderNeedsInstance)
+			il.Emit(OpCodes.Ldarg_0);
 
-	// ReSharper disable once UnusedMember.Local
-	private static void Serialize<T>(Serializer serializer, Stream stream, ImmutableArray<T> ob)
-	{
-		var array = ImmutableCollectionsMarshal.AsArray(ob);
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldloca_S, arrayLocal);
+		il.Emit(OpCodes.Call, Helpers.GetCheckedReader(arrayType, arrayData));
 
-		serializer.Serialize(stream, array);
-	}
-
-	// ReSharper disable once UnusedMember.Local
-	private static void Deserialize<T>(Serializer serializer, Stream stream, out ImmutableArray<T> ob)
-	{
-		var array = Helpers.CastDeserialized<T[]>(serializer.Deserialize(stream));
-
-		ob = ImmutableCollectionsMarshal.AsImmutableArray(array);
+		il.Emit(OpCodes.Ldarg_2);
+		il.Emit(OpCodes.Ldloc_S, arrayLocal);
+		il.Emit(OpCodes.Call, typeof(ImmutableCollectionsMarshal).GetMethod(nameof(ImmutableCollectionsMarshal.AsImmutableArray))!
+			.MakeGenericMethod(elementType));
+		il.Emit(OpCodes.Stobj, type);
+		il.Emit(OpCodes.Ret);
 	}
 }
