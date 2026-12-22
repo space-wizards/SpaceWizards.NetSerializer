@@ -12,7 +12,7 @@ using System.Collections.Immutable;
 using System.Reflection;
 using System.Reflection.Emit;
 
-namespace NetSerializer;
+namespace NetSerializer.TypeSerializers;
 
 /// <summary>
 /// Serializes <see cref="Dictionary{TKey,TValue}"/> and <see cref="ImmutableDictionary{TKey,TValue}"/>.
