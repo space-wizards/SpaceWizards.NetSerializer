@@ -9,141 +9,212 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
-using System.Diagnostics;
-using System.IO;
-using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 
-namespace NetSerializer
+namespace NetSerializer;
+
+/// <summary>
+/// Serializes <see cref="Dictionary{TKey,TValue}"/> and <see cref="ImmutableDictionary{TKey,TValue}"/>.
+/// </summary>
+/// <remarks>
+/// Wire format: varint (count + 1), where 0 means null, then each key followed by its value.
+/// </remarks>
+sealed class DictionarySerializer : IDynamicTypeSerializer
 {
-	sealed class DictionarySerializer : IStaticTypeSerializer
+	static readonly MethodInfo ToImmutableMethod =
+		typeof(DictionarySerializer).GetMethod(nameof(ToImmutable), BindingFlags.Static | BindingFlags.NonPublic)!;
+
+	public bool Handles(Type type)
 	{
-		public bool Handles(Type type)
-		{
-			if (!type.IsGenericType)
-				return false;
+		if (!type.IsGenericType)
+			return false;
 
-			var genTypeDef = type.GetGenericTypeDefinition();
+		var genTypeDef = type.GetGenericTypeDefinition();
 
-			return genTypeDef == typeof(Dictionary<,>) || genTypeDef == typeof(ImmutableDictionary<,>);
-		}
+		return genTypeDef == typeof(Dictionary<,>) || genTypeDef == typeof(ImmutableDictionary<,>);
+	}
 
-		public IEnumerable<Type> GetSubtypes(Type type)
-		{
-			// Dictionary<K,V> is stored as KeyValuePair<K,V>[]
+	public IEnumerable<Type> GetSubtypes(Type type)
+	{
+		var genArgs = type.GetGenericArguments();
+		return new[] { typeof(uint), genArgs[0], genArgs[1] };
+	}
 
-			var genArgs = type.GetGenericArguments();
+	public void GenerateWriterMethod(Serializer serializer, Type type, ILGenerator il)
+	{
+		// arg0: Serializer, arg1: Stream, arg2: value
 
-			var serializedType = typeof(KeyValuePair<,>).MakeGenericType(genArgs).MakeArrayType();
+		var genArgs = type.GetGenericArguments();
+		var kvpType = typeof(KeyValuePair<,>).MakeGenericType(genArgs);
+		var keyGetter = kvpType.GetProperty(nameof(KeyValuePair<int, int>.Key))!.GetMethod!;
+		var valueGetter = kvpType.GetProperty(nameof(KeyValuePair<int, int>.Value))!.GetMethod!;
+		var keyData = serializer.GetIndirectData(genArgs[0]);
+		var valueData = serializer.GetIndirectData(genArgs[1]);
 
-			return new[] { serializedType };
-		}
+		// if value == null write 0
+		var notNullLabel = il.DefineLabel();
+		il.Emit(OpCodes.Ldarg_2);
+		il.Emit(OpCodes.Brtrue_S, notNullLabel);
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldc_I4_0);
+		il.Emit(OpCodes.Call, serializer.GetDirectWriter(typeof(uint)));
+		il.Emit(OpCodes.Ret);
+		il.MarkLabel(notNullLabel);
 
-		public MethodInfo GetStaticWriter(Type type)
-		{
-			Debug.Assert(type.IsGenericType);
+		// write count + 1
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldarg_2);
+		il.Emit(OpCodes.Callvirt, type.GetProperty("Count")!.GetMethod!);
+		il.Emit(OpCodes.Ldc_I4_1);
+		il.Emit(OpCodes.Add);
+		il.Emit(OpCodes.Call, serializer.GetDirectWriter(typeof(uint)));
 
-			if (!type.IsGenericType)
-				throw new Exception();
+		// foreach (var kvp in value) with the struct enumerator so nothing is boxed
+		var getEnumerator = type.GetMethod("GetEnumerator", Type.EmptyTypes)!;
+		var enumeratorType = getEnumerator.ReturnType;
+		var enumeratorLocal = il.DeclareLocal(enumeratorType);
+		var kvpLocal = il.DeclareLocal(kvpType);
 
-			var genTypeDef = type.GetGenericTypeDefinition();
+		il.Emit(OpCodes.Ldarg_2);
+		il.Emit(OpCodes.Callvirt, getEnumerator);
+		il.Emit(OpCodes.Stloc, enumeratorLocal);
 
-			Debug.Assert(genTypeDef == typeof(Dictionary<,>) || genTypeDef == typeof(ImmutableDictionary<,>));
+		var loopBodyLabel = il.DefineLabel();
+		var loopCheckLabel = il.DefineLabel();
+		il.Emit(OpCodes.Br, loopCheckLabel);
 
-			var containerType = this.GetType();
+		il.MarkLabel(loopBodyLabel);
+		il.Emit(OpCodes.Ldloca, enumeratorLocal);
+		il.Emit(OpCodes.Call, enumeratorType.GetProperty("Current")!.GetMethod!);
+		il.Emit(OpCodes.Stloc, kvpLocal);
 
-			var writer = Helpers.GetGenWriter(containerType, genTypeDef);
+		if (keyData.WriterNeedsInstance)
+			il.Emit(OpCodes.Ldarg_0);
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldloca, kvpLocal);
+		il.Emit(OpCodes.Call, keyGetter);
+		il.Emit(OpCodes.Call, keyData.WriterMethodInfo);
 
-			var genArgs = type.GetGenericArguments();
+		if (valueData.WriterNeedsInstance)
+			il.Emit(OpCodes.Ldarg_0);
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldloca, kvpLocal);
+		il.Emit(OpCodes.Call, valueGetter);
+		il.Emit(OpCodes.Call, valueData.WriterMethodInfo);
 
-			writer = writer.MakeGenericMethod(genArgs);
+		il.MarkLabel(loopCheckLabel);
+		il.Emit(OpCodes.Ldloca, enumeratorLocal);
+		il.Emit(OpCodes.Call, enumeratorType.GetMethod("MoveNext", Type.EmptyTypes)!);
+		il.Emit(OpCodes.Brtrue, loopBodyLabel);
 
-			return writer;
-		}
+		// Dictionary's Dispose is a NOOP, ImmutableDictionary's returns memory.
+		il.Emit(OpCodes.Ldloca, enumeratorLocal);
+		il.Emit(OpCodes.Call, enumeratorType.GetMethod("Dispose", Type.EmptyTypes)!);
 
-		public MethodInfo GetStaticReader(Type type)
-		{
-			Debug.Assert(type.IsGenericType);
+		il.Emit(OpCodes.Ret);
+	}
 
-			if (!type.IsGenericType)
-				throw new Exception();
+	public void GenerateReaderMethod(Serializer serializer, Type type, ILGenerator il)
+	{
+		// arg0: Serializer, arg1: stream, arg2: out value
 
-			var genTypeDef = type.GetGenericTypeDefinition();
+		var genArgs = type.GetGenericArguments();
+		var keyType = genArgs[0];
+		var valueType = genArgs[1];
+		var dictType = typeof(Dictionary<,>).MakeGenericType(genArgs);
+		var kvpType = typeof(KeyValuePair<,>).MakeGenericType(genArgs);
+		var keyData = serializer.GetIndirectData(keyType);
+		var valueData = serializer.GetIndirectData(valueType);
 
-			Debug.Assert(genTypeDef == typeof(Dictionary<,>) || genTypeDef == typeof(ImmutableDictionary<,>));
+		// read count + 1
+		var lenLocal = il.DeclareLocal(typeof(uint));
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldloca_S, lenLocal);
+		il.Emit(OpCodes.Call, serializer.GetDirectReader(typeof(uint)));
 
-			var containerType = this.GetType();
+		// if len == 0, return null
+		var notNullLabel = il.DefineLabel();
+		il.Emit(OpCodes.Ldloc_S, lenLocal);
+		il.Emit(OpCodes.Brtrue_S, notNullLabel);
+		il.Emit(OpCodes.Ldarg_2);
+		il.Emit(OpCodes.Ldnull);
+		il.Emit(OpCodes.Stind_Ref);
+		il.Emit(OpCodes.Ret);
+		il.MarkLabel(notNullLabel);
 
-			var reader = Helpers.GetGenReader(containerType, genTypeDef);
+		il.Emit(OpCodes.Ldloc_S, lenLocal);
+		il.Emit(OpCodes.Ldc_I4_1);
+		il.Emit(OpCodes.Sub);
+		il.Emit(OpCodes.Stloc_S, lenLocal);
 
-			var genArgs = type.GetGenericArguments();
+		// Validate the declared count before allocating. An entry is at least one byte if either half is.
+		var neverEmpty = Helpers.ElementsNeverEmpty(serializer, keyType) || Helpers.ElementsNeverEmpty(serializer, valueType);
+		il.Emit(OpCodes.Ldarg_0);
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldloc_S, lenLocal);
+		il.Emit(neverEmpty ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
+		il.Emit(OpCodes.Sizeof, kvpType);
+		il.Emit(OpCodes.Call, typeof(Helpers).GetMethod(nameof(Helpers.ValidateCollectionLength))!);
 
-			reader = reader.MakeGenericMethod(genArgs);
+		var dictLocal = il.DeclareLocal(dictType);
+		il.Emit(OpCodes.Ldloc_S, lenLocal);
+		il.Emit(OpCodes.Conv_I4);
+		il.Emit(OpCodes.Newobj, dictType.GetConstructor(new[] { typeof(int) })!);
+		il.Emit(OpCodes.Stloc_S, dictLocal);
 
-			return reader;
-		}
+		var keyLocal = il.DeclareLocal(keyType);
+		var valueLocal = il.DeclareLocal(valueType);
+		var idxLocal = il.DeclareLocal(typeof(int));
 
-		private static void BaseWritePrimitive<TKey, TValue>(Serializer serializer, Stream stream, IReadOnlyDictionary<TKey, TValue> value)
-		{
-			if (value == null)
-			{
-				serializer.Serialize(stream, null);
-				return;
-			}
+		il.Emit(OpCodes.Ldc_I4_0);
+		il.Emit(OpCodes.Stloc_S, idxLocal);
 
-			var kvpArray = new KeyValuePair<TKey, TValue>[value.Count];
+		var loopBodyLabel = il.DefineLabel();
+		var loopCheckLabel = il.DefineLabel();
+		il.Emit(OpCodes.Br, loopCheckLabel);
 
-			int i = 0;
-			foreach (var kvp in value)
-				kvpArray[i++] = kvp;
+		il.MarkLabel(loopBodyLabel);
 
-			serializer.Serialize(stream, kvpArray);
-		}
+		if (keyData.ReaderNeedsInstance)
+			il.Emit(OpCodes.Ldarg_0);
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldloca_S, keyLocal);
+		il.Emit(OpCodes.Call, Helpers.GetCheckedReader(keyType, keyData));
 
-		public static void WritePrimitive<TKey, TValue>(Serializer serializer, Stream stream, Dictionary<TKey, TValue> value)
-		{
-			BaseWritePrimitive(serializer, stream, value);
-		}
+		if (valueData.ReaderNeedsInstance)
+			il.Emit(OpCodes.Ldarg_0);
+		il.Emit(OpCodes.Ldarg_1);
+		il.Emit(OpCodes.Ldloca_S, valueLocal);
+		il.Emit(OpCodes.Call, Helpers.GetCheckedReader(valueType, valueData));
 
-		public static void WritePrimitive<TKey, TValue>(Serializer serializer, Stream stream, ImmutableDictionary<TKey, TValue> value)
-		{
-			BaseWritePrimitive(serializer, stream, value);
-		}
+		// Add throws on duplicate or null keys, as before.
+		il.Emit(OpCodes.Ldloc_S, dictLocal);
+		il.Emit(OpCodes.Ldloc_S, keyLocal);
+		il.Emit(OpCodes.Ldloc_S, valueLocal);
+		il.Emit(OpCodes.Callvirt, dictType.GetMethod("Add", new[] { keyType, valueType })!);
 
-		public static void ReadPrimitive<TKey, TValue>(Serializer serializer, Stream stream, out Dictionary<TKey, TValue> value)
-		{
-			var kvpArray = Helpers.CastDeserialized<KeyValuePair<TKey, TValue>[]>(serializer.Deserialize(stream));
+		il.Emit(OpCodes.Ldloc_S, idxLocal);
+		il.Emit(OpCodes.Ldc_I4_1);
+		il.Emit(OpCodes.Add);
+		il.Emit(OpCodes.Stloc_S, idxLocal);
 
-			if (kvpArray == null)
-			{
-				value = null;
-				return;
-			}
+		il.MarkLabel(loopCheckLabel);
+		il.Emit(OpCodes.Ldloc_S, idxLocal);
+		il.Emit(OpCodes.Ldloc_S, lenLocal);
+		il.Emit(OpCodes.Conv_I4);
+		il.Emit(OpCodes.Blt, loopBodyLabel);
 
-			value = new Dictionary<TKey, TValue>(kvpArray.Length);
+		il.Emit(OpCodes.Ldarg_2);
+		il.Emit(OpCodes.Ldloc_S, dictLocal);
+		if (type.GetGenericTypeDefinition() == typeof(ImmutableDictionary<,>))
+			il.Emit(OpCodes.Call, ToImmutableMethod.MakeGenericMethod(genArgs));
+		il.Emit(OpCodes.Stind_Ref);
+		il.Emit(OpCodes.Ret);
+	}
 
-			try
-			{
-				foreach (var kvp in kvpArray)
-					value.Add(kvp.Key, kvp.Value);
-			}
-			catch (ArgumentException e)
-			{
-				// Duplicate key, or a null key (ArgumentNullException is an ArgumentException).
-				throw new InvalidDataException("Invalid dictionary contents", e);
-			}
-		}
-
-		public static void ReadPrimitive<TKey, TValue>(Serializer serializer, Stream stream, out ImmutableDictionary<TKey, TValue> value)
-		{
-			ReadPrimitive(serializer, stream, out Dictionary<TKey, TValue> builder);
-			if (builder == null)
-			{
-				value = null;
-				return;
-			}
-
-			value = builder.ToImmutableDictionary();
-		}
+	static ImmutableDictionary<TKey, TValue> ToImmutable<TKey, TValue>(Dictionary<TKey, TValue> dict)
+	{
+		return dict.ToImmutableDictionary();
 	}
 }
